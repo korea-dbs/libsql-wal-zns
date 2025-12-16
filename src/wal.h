@@ -56,6 +56,9 @@ typedef struct libsql_wal_methods {
   /* Read a page from the write-ahead log, if it is present. */
   int (*xFindFrame)(wal_impl* pWal, unsigned int, unsigned int *);
   int (*xReadFrame)(wal_impl* pWal, unsigned int, int, unsigned char *);
+  // ywshin: add wal methods (xReadFrameZNS)
+  int (*xReadFrameZNS)(wal_impl* pWal, unsigned int, int, unsigned char *);
+  /////////////////////////////////////////////////////////////////////////
   int (*xReadFrameRaw)(wal_impl* pWal, unsigned int, int, unsigned char *);
 
   /* If the WAL is not empty, return the size of the database. */

@@ -22,6 +22,9 @@
 #include "sqliteInt.h"
 #include "wal.h"
 
+// ywshin: add zbd library
+#include <libzbd/zbd.h>
+#include "zbd.h"
 
 /******************* NOTES ON THE DESIGN OF THE PAGER ************************
 **
@@ -3064,7 +3067,9 @@ static int readDbPage(PgHdr *pPg){
     if( rc ) return rc;
   }
   if( iFrame ){
-    rc = pPager->wal->methods.xReadFrame(pPager->wal->pData, iFrame,pPager->pageSize,pPg->pData);
+    // ywshin: read WAL from ZNS in readDbPage()
+    // rc = pPager->wal->methods.xReadFrame(pPager->wal->pData, iFrame, pPager->pageSize,pPg->pData);
+    rc = pPager->wal->methods.xReadFrameZNS(pPager->wal->pData, iFrame, pPager->pageSize, pPg->pData);
   }else
 #endif
   {

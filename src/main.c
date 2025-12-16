@@ -16,6 +16,9 @@
 */
 #include "sqliteInt.h"
 
+// ywshin: include "zbd.h"
+#include "zbd.h"
+
 #ifdef SQLITE_ENABLE_FTS3
 # include "fts3.h"
 #endif
@@ -24,7 +27,7 @@
 #endif
 #if defined(SQLITE_ENABLE_ICU) || defined(SQLITE_ENABLE_ICU_COLLATIONS)
 # include "sqliteicu.h"
-#endif
+#endif 
 
 /*
 ** This is an extension initializer that is a no-op and always
@@ -3450,6 +3453,12 @@ int libsql_handle_extra_uri_params(sqlite3 *db, const char *zOpen);
 ** sqlite3_open() and sqlite3_open16(). The database filename "zFilename" 
 ** is UTF-8 encoded.
 */
+
+// ywshin: zdb related path
+char zns_path[4096] = "/dev/nvme1n1";
+int zns_fd=0;
+struct zbd_opts opts;
+
 static int openDatabase(
   const char *zFilename,          /* Database filename UTF-8 encoded */
   sqlite3 **ppDb,                 /* OUT: Returned database handle */
@@ -3809,6 +3818,18 @@ opendb_out:
   }
 #endif
   sqlite3_free_filename(zOpen);
+  
+  // ywshin: here, we open the ZNS devcie and configure it.
+  memset(&opts, 0, sizeof(struct zbd_opts));
+  opts.rep_opt = ZBD_RO_ALL;
+  opts.rep_dump = false;
+  opts.unit = 1;
+  opts.dev_path = zns_path;
+  zns_fd = zbd_open(opts.dev_path,
+           O_RDWR | O_DIRECT | O_LARGEFILE,
+           &opts.dev_info);
+
+  fprintf(stderr, "[INFO] we open the ZNS device! zns_fd: %d\n", zns_fd);
   return rc;
 }
 

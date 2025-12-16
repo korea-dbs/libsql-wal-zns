@@ -47,9 +47,10 @@ def no_vectors(n, q):
         print(f'SELECT id, value FROM x WHERE id = {np.random.randint(n)};')
     print('---search')
 
-def bruteforce(dim, n, q):
+def bruteforce(dim, n, u, q):
     dim = int(dim)
     n = int(n)
+    u = int(u)
     q = int(q)
     print('PRAGMA journal_mode=WAL;')
     print(f'CREATE TABLE x ( id INTEGER PRIMARY KEY, embedding FLOAT32({dim}) );')
@@ -67,12 +68,25 @@ def diskann(dim, n, q):
     n = int(n)
     q = int(q)
     print('PRAGMA journal_mode=WAL;')
+    # print('PRAGMA wal_autocheckpoint=0;') # ywshin: no autocheckpoint
     print(f'CREATE TABLE x ( id INTEGER PRIMARY KEY, embedding FLOAT32({dim}) );')
     print(f"CREATE INDEX x_idx ON x( libsql_vector_idx(embedding) );")
     for i in range(n):
         vector = f"[{','.join(map(str, np.random.uniform(-1, 1, size=dim)))}]"
         print(f'INSERT INTO x VALUES ({i}, vector(\'{vector}\'));')
     print('---inserts')
+    
+    # ywshin
+    #for i in range(n):
+    #    target_id = i % n  # 기존 row를 순환하면서 update
+    #    vector = f"[{','.join(map(str, np.random.uniform(-1, 1, size=dim)))}]"
+    #    print(
+    #        f"UPDATE x SET embedding = vector('{vector}') WHERE id = {target_id};"
+    #    )
+
+    #print('---updates')
+
+
     for i in range(q):
         vector = f"[{','.join(map(str, np.random.uniform(-1, 1, size=dim)))}]"
         print(f'SELECT id FROM vector_top_k(\'x_idx\', vector(\'{vector}\'), 1);')

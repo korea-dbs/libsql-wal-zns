@@ -5812,4 +5812,11 @@ sqlite3_uint64 sqlite3Hwtime(void);
 # define IS_STMT_SCANSTATUS(db) 0
 #endif
 
+// ywshin: add zbd related variables
+/* ************************************ */
+extern struct zbd_opts opts;
+extern int zns_fd;
+extern char zns_path[4096];
+/* ************************************ */
+
 #endif /* SQLITEINT_H */

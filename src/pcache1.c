@@ -787,6 +787,11 @@ static sqlite3_pcache *pcache1Create(int szPage, int szExtra, int bPurgeable){
     pCache->szPage = szPage;
     pCache->szExtra = szExtra;
     pCache->szAlloc = szPage + szExtra + ROUND8(sizeof(PgHdr1));
+    
+    // ywshin: we need to align 4096 byte for ZNS IO
+    pCache->szAlloc += (pCache->szAlloc % 4096 != 0) ? (4096 - (pCache->szAlloc % 4096)) : 0;
+    //////////////////////////////////////////////////////////////////////////////////////////
+    
     pCache->bPurgeable = (bPurgeable ? 1 : 0);
     pcache1ResizeHash(pCache);
     if( bPurgeable ){

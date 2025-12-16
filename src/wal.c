@@ -252,6 +252,44 @@
 
 #include "wal.h"
 
+// ywshin: zbd
+#include "zbd.h"
+// ywshin: zns IO function
+static ssize_t zbd_rw(int fd, bool read, void *buf, size_t count, off_t offset)
+{
+        size_t remaining = count;
+        off_t ofst = offset;
+        ssize_t ret;
+
+        while (remaining) {
+                if (read)
+                        ret = pread(fd, buf, remaining, ofst);
+                else
+                        ret = pwrite(fd, buf, remaining, ofst);
+                if (ret < 0) {
+                        fprintf(stderr, "[ZBD-ERROR] %s failed %d (%s) offset: %lld, size: %lld\n",
+                                read ? "read" : "write",
+                                errno, strerror(errno), offset, count);
+                        return -1;
+                }
+                if (!ret)
+                        break;
+
+                remaining -= ret;
+                ofst += ret;
+        }
+    
+        // managing metadata
+        opts.len += count;
+        opts.ofst = ofst;
+
+        return count - remaining;
+}
+
+
+// ywshin: variable for checkpoint counting
+int gWalCheckpointCount = 0;
+
 int libsql_pager_codec(libsql_pghdr *p, void **ret);
 
 typedef libsql_pghdr PgHdr;
@@ -492,6 +530,11 @@ struct WalCkptInfo {
 */
 #define walFrameOffset(iFrame, szPage) (                               \
   WAL_HDRSIZE + ((iFrame)-1)*(i64)((szPage)+WAL_FRAME_HDRSIZE)         \
+)
+
+// ywshin: zns
+#define walFrameOffsetZNS(iFrame, szPage) (                               \
+  WAL_HDRSIZE + ((iFrame)-1)*(i64)(WAL_FRAME_HDRSIZE)                     \
 )
 
 /*
@@ -1280,7 +1323,7 @@ static int walIndexRecover(Wal *pWal){
 
     /* Read in the WAL header. */
     rc = sqlite3OsRead(pWal->pWalFd, aBuf, WAL_HDRSIZE, 0);
-    if( rc!=SQLITE_OK ){
+	if( rc!=SQLITE_OK ){
       goto recovery_error;
     }
 
@@ -1979,6 +2022,21 @@ static void walRestartHdr(Wal *pWal, u32 salt1){
   assert( pInfo->aReadMark[0]==0 );
 }
 
+/* ywshin: Mapping of a WAL frame to a DB page number for sorting during checkpoint */
+typedef struct WalPgMap {
+  u32 pgno;   /* Page number in the database */
+  u32 frame;  /* Frame number in the WAL */
+} WalPgMap;
+
+/* ywshin: Comparison function for sorting WAL pages by page number (ascending) */
+static int cmpWalPgMap(const void *a, const void *b){
+  const WalPgMap *pa = (const WalPgMap*)a;
+  const WalPgMap *pb = (const WalPgMap*)b;
+  if( pa->pgno < pb->pgno ) return -1;
+  if( pa->pgno > pb->pgno ) return 1;
+  return 0;
+}
+
 /*
 ** Copy as much content as we can from the WAL back into the database file
 ** in response to an sqlite3_wal_checkpoint() request or the equivalent.
@@ -2010,6 +2068,10 @@ static void walRestartHdr(Wal *pWal, u32 salt1){
 ** checkpoint is running (in any other thread or process) at the same
 ** time.
 */
+// ywshin: set zone size and number of zones
+// you need to modify to fit the actual device
+#define ZONE_SIZE (256 * 1024 * 1024) 
+#define NUM_ZONES 16
 static int walCheckpoint(
   Wal *pWal,                      /* Wal connection */
   sqlite3 *db,                    /* Check for interrupts on this handle */
@@ -2021,6 +2083,12 @@ static int walCheckpoint(
   void *pCbData,                  /* User data passed to xCb */
   int (*xCb)(void* pCbData, int mxSafeFrame, const unsigned char* pPage, int nPage, int pageNo, int frameNo) /* Checkpoint callback */
 ){
+  // ywshin: Declare map
+  WalPgMap *map = NULL;
+  int mapCount = 0;
+  int mapCap = 0;
+  u32 memUsed = 0;
+	
   int rc = SQLITE_OK;             /* Return code */
   int szPage;                     /* Database page-size */
   struct WalIteratorRev pIter = { 0 };         /* Wal iterator context */
@@ -2110,8 +2178,10 @@ static int walCheckpoint(
 
       }
 
+      // ywshin: we need to read from ZNS device and copy to database file
       /* Iterate through the contents of the WAL, copying data to the db file */
       while( rc==SQLITE_OK && 0==walIteratorRevNext(&pIter, &iDbpage, &iFrame) ){
+	    /* ywshin
         i64 iOffset;
         assert( walFramePgno(pWal, iFrame)==iDbpage );
         SEH_INJECT_FAULT;
@@ -2119,22 +2189,114 @@ static int walCheckpoint(
           rc = db->mallocFailed ? SQLITE_NOMEM_BKPT : SQLITE_INTERRUPT;
           break;
         }
+        */
+
         if( iFrame<=nBackfill || iFrame>mxSafeFrame || iDbpage>mxPage ){
           continue;
         }
-        iOffset = walFrameOffset(iFrame, szPage) + WAL_FRAME_HDRSIZE;
-        /* testcase( IS_BIG_INT(iOffset) ); // requires a 4GiB WAL file */
-        rc = sqlite3OsRead(pWal->pWalFd, zBuf, szPage, iOffset);
-        if( rc!=SQLITE_OK ) break;
-        iOffset = (iDbpage-1)*(i64)szPage;
-        testcase( IS_BIG_INT(iOffset) );
-        rc = sqlite3OsWrite(pWal->pDbFd, zBuf, szPage, iOffset);
-        if( rc!=SQLITE_OK ) break;
+
+        // ywshin
+        if( mapCount >= mapCap ){
+          int newCap = mapCap ? mapCap*2 : 1024;
+
+          u64 oldBytes = (u64)mapCap * sizeof(WalPgMap);
+          u64 newBytes = (u64)newCap * sizeof(WalPgMap);
+
+          WalPgMap *newMap = (WalPgMap*)sqlite3_realloc64(map, sizeof(WalPgMap)*newCap);
+          if( !newMap ){
+            rc = SQLITE_NOMEM;
+            goto walcheckpoint_out;
+          }
+          map = newMap;
+          
+          memUsed += (newBytes - oldBytes);
+          /*
+          FILE *fpMem = fopen("/home/yewon77/veclite-seq/benchmark/wal_log/mem_usage.txt", "a");
+          if( fpMem ){
+            fprintf(fpMem,
+              "map resized: oldCap=%d newCap=%d oldBytes=%llu newBytes=%llu memUsed=%llu\n",
+              mapCap, newCap,
+              (unsigned long long)oldBytes,
+              (unsigned long long)newBytes,
+              (unsigned long long)memUsed
+            );
+            fclose(fpMem);
+          }
+          */
+
+          mapCap = newCap;
+        }
+        map[mapCount].pgno = iDbpage;
+        map[mapCount].frame = iFrame;
+        mapCount++;
+      }
+
+      /* ywshin: Sort by page number before writing (for sequential DB write) */
+      if( mapCount > 0 ){
+        qsort(map, mapCount, sizeof(WalPgMap), cmpWalPgMap);
+      }
+
+      /* ywshin: Sequentially write sorted pages into the DB file */
+      // fix memory leaks
+      void *localBuf = NULL;
+      int allocedBuf = 0;
+      if (posix_memalign(&localBuf, 4096, szPage) == 0) {
+        allocedBuf = 1;
+      } else {
+        localBuf = NULL;
+        allocedBuf = 0;
+        /* If you cannot allocate aligned buffer, fallback to malloc? */
+        localBuf = sqlite3_malloc(szPage);
+        if (localBuf) allocedBuf = 2; /* mark different free strategy if you want */
+      }
+      
+      /*
+      FILE *fp2 = fopen("/home/femu/libsql-sqlite3/benchmark/wal_log/seq_checkpoint_page_order.txt", "a");
+      if (!fp2) {
+        fprintf(stderr, "[WARN] Cannot open seq_checkpoint_page_order.txt for append\n");
+      }
+      */
+      for(int k=0; k<mapCount && rc==SQLITE_OK; k++){
+        i64 iOffsetWal, iOffsetDb;
+
+        u32 iDbpage = map[k].pgno;
+        u32 iFrame = map[k].frame;
+
+        // ywshin: re-calculate the offset
+	    // iOffset = walFrameOffset(iFrame, szPage) + WAL_FRAME_HDRSIZE;
+	    /* testcase( IS_BIG_INT(iOffset) ); // requires a 4GiB WAL file */
+        // rc = sqlite3OsRead(pWal->pWalFd, zBuf, szPage, iOffset);
+        iOffsetWal = (iFrame-1) * szPage;
+        
+        zbd_rw(zns_fd, true, (u8*)localBuf, szPage, iOffsetWal);
+
+        rc = SQLITE_OK;
+	    if( rc!=SQLITE_OK ) break;
+        iOffsetDb = (iDbpage-1)*(i64)szPage;
+        testcase( IS_BIG_INT(iOffsetDb) );
+        rc = sqlite3OsWrite(pWal->pDbFd, (u8*)localBuf, szPage, iOffsetDb);
+
+        /* Log the order of pages written during checkpoint */
+        /*
+        if( fp2 ){
+          fprintf(fp2, "CHECKPOINT pgno=%u (frame=%u)\n", iDbpage, iFrame);
+        }
+        */
+
+	    if( rc!=SQLITE_OK ) break;
         if (xCb) {
             rc = (xCb)(pCbData, mxSafeFrame, zBuf, szPage, iDbpage, iFrame);
         }
         if( rc!=SQLITE_OK ) break;
       }
+      /* after loop: close file and free buffer */
+      // if (fp2) fclose(fp2);
+      if (localBuf) {
+        if (allocedBuf == 1) free(localBuf);     /* posix_memalign -> free */
+        else sqlite3_free(localBuf);             /* if fallback used sqlite3_malloc */
+        localBuf = NULL;
+      }
+
       sqlite3OsFileControl(pWal->pDbFd, SQLITE_FCNTL_CKPT_DONE, 0);
 
       /* If work was actually accomplished... */
@@ -2207,8 +2369,24 @@ static int walCheckpoint(
   }
 
  walcheckpoint_out:
+  // ywshin: clean up
+  if (map) {
+      sqlite3_free(map); 
+      map = NULL;
+  }
+
+  // ywshin: reset zone for WAL file
+  int zone_nums = ((iFrame-1) * szPage) / ZONE_SIZE + 1; // calculate zone numbers of WAL file
+  for (int i = 0; i < zone_nums; i++) {
+      off_t zone_start = i * ZONE_SIZE;
+      int ret = zbd_reset_zones(zns_fd, zone_start, opts.len);
+      if (ret != 0) {
+          fprintf(stderr, "[ERROR] Failed to reset zone at offset: %lld\n", (long long)zone_start);
+      }
+  }
+
   SEH_FREE_ON_ERROR(pIter, 0);
-  walIteratorRevFree(&pIter);
+  walIteratorRevFree(&pIter); 
   return rc;
 }
 
@@ -3402,6 +3580,34 @@ static int sqlite3WalReadFrame(
   return sqlite3OsRead(pWal->pWalFd, pOut, (nOut>sz ? sz : nOut), iOffset);
 }
 
+// ywshin: sqlite3WalReadFrameZNS
+static int sqlite3WalReadFrameZNS(
+  Wal *pWal,                      /* WAL handle */
+  u32 iRead,                      /* Frame to read */
+  int nOut,                       /* Size of buffer pOut in bytes */
+  u8 *pOut                        /* Buffer to write page data to */
+){
+  int szPage;
+  i64 iOffset;
+  
+  szPage = walPagesize(pWal);
+  testcase( szPage<=32768 );
+  testcase( szPage>=65536 );
+  // iOffset = walFrameOffset(iRead, szPage) + WAL_FRAME_HDRSIZE;
+  /* testcase( IS_BIG_INT(iOffset) ); // requires a 4GiB WAL */
+  // read wal file
+  // we need to re-calculate iOffset;
+
+#ifdef ZNS_DEBUG
+  fprintf(stderr, "HEY !!! READ THE WAL FRAME!!! offset: %ld  size:%ld iRead:%d\n"
+  , iOffset, szPage, iRead);
+#endif 
+  
+  iOffset = (iRead-1) * szPage;  
+  zbd_rw(zns_fd, true, pOut, (nOut>szPage ? szPage : nOut), iOffset);
+  return SQLITE_OK;
+}
+
 /*
 ** Read the contents of frame iRead from the wal file into buffer pOut
 ** (which is nOut bytes in size). Return SQLITE_OK if successful, or an
@@ -3434,7 +3640,6 @@ static Pgno sqlite3WalDbsize(Wal *pWal){
   }
   return 0;
 }
-
 
 /*
 ** This function starts a write transaction on the WAL.
@@ -3709,6 +3914,37 @@ static int walWriteToLog(
   return rc;
 }
 
+// ywshin: write wal!
+static int walWriteToZNS(
+  WalWriter *p,              /* WAL to write to */
+  void *pContent,            /* Content to be written */
+  int iAmt,                  /* Number of bytes to write */
+  sqlite3_int64 iOffset      /* Start writing at this offset */
+){
+  int rc;
+  if( iOffset<p->iSyncPoint && iOffset+iAmt>=p->iSyncPoint ){
+    // ywshin: here, we skip the flush now;
+    fprintf(stderr, "[WARNING] we need to care flush point!\n");
+    /*
+    int iFirstAmt = (int)(p->iSyncPoint - iOffset);
+    rc = sqlite3OsWrite(p->pFd, pContent, iFirstAmt, iOffset);
+    if( rc ) return rc;
+    iOffset += iFirstAmt;
+    iAmt -= iFirstAmt;
+    pContent = (void*)(iFirstAmt + (char*)pContent);
+    assert( WAL_SYNC_FLAGS(p->syncFlags)!=0 );
+    rc = sqlite3OsSync(p->pFd, WAL_SYNC_FLAGS(p->syncFlags));
+    if( iAmt==0 || rc ) return rc;
+    */
+  }
+  //rc = sqlite3OsWrite(p->pFd, pContent, iAmt, iOffset);
+
+  //fprintf(stderr, "here we write to WAL file !!! %d %d\n", iAmt, iOffset);
+  zbd_rw(zns_fd, false, pContent, iAmt, iOffset);
+  rc = SQLITE_OK;
+  return rc;
+}
+
 /*
 ** Write out a single frame of the WAL
 */
@@ -3718,6 +3954,16 @@ static int walWriteOneFrame(
   int nTruncate,              /* The commit flag.  Usually 0.  >0 for commit */
   sqlite3_int64 iOffset       /* Byte offset at which to write */
 ){
+  // ywshin: log page_no
+  u32 pgno = pPage->pgno;  // page number of the page which is written to WAL
+  /*
+  FILE *fp = fopen("/home/yewon77/libsql-sqlite3/benchmark/wal_log/seq_wal_page_log.txt", "a");
+  if (fp) {
+      fprintf(fp, "WAL_WRITE pgno=%u\n", pgno);
+      fclose(fp);
+  }
+  */
+
   int rc;                         /* Result code from subfunctions */
   void *pData;                    /* Data actually written */
   u8 aFrame[WAL_FRAME_HDRSIZE];   /* Buffer to assemble frame-header in */
@@ -3729,7 +3975,11 @@ static int walWriteOneFrame(
   rc = walWriteToLog(p, aFrame, sizeof(aFrame), iOffset);
   if( rc ) return rc;
   /* Write the page data */
-  rc = walWriteToLog(p, pData, p->szPage, iOffset+sizeof(aFrame));
+  
+  // ywshin: re-calculate the offset;
+  sqlite3_int64 new_off = ((iOffset - WAL_HDRSIZE) / WAL_FRAME_HDRSIZE) * p->szPage;
+  rc = walWriteToZNS(p, pData, p->szPage, new_off);
+  // rc = walWriteToLog(p, pData, p->szPage, iOffset+sizeof(aFrame));
   return rc;
 }
 
@@ -3771,6 +4021,8 @@ static int walRewriteChecksums(Wal *pWal, u32 iLast){
   pWal->iReCksum = 0;
   for(; rc==SQLITE_OK && iRead<=iLast; iRead++){
     i64 iOff = walFrameOffset(iRead, szPage);
+    // opt(ywshin): here, we need to firgure it out updating of checksum values in WAL file.
+
     rc = sqlite3OsRead(pWal->pWalFd, aBuf, szPage+WAL_FRAME_HDRSIZE, iOff);
     if( rc==SQLITE_OK ){
       u32 iPgno, nDbSize;
@@ -3862,6 +4114,9 @@ static int walFrames(
     pWal->hdr.aFrameCksum[1] = aCksum[1];
     pWal->truncateOnCommit = 1;
 
+    // ywshin: here, we use original WAL file as metadata file;
+    // actual wal page data sotred in the ZNS raw device.
+  
     rc = sqlite3OsWrite(pWal->pWalFd, aWalHdr, sizeof(aWalHdr), 0);
     WALTRACE(("WAL%p: wal-header write %s\n", pWal, rc ? "failed" : "ok"));
     if( rc!=SQLITE_OK ){
@@ -3890,7 +4145,10 @@ static int walFrames(
   w.iSyncPoint = 0;
   w.syncFlags = sync_flags;
   w.szPage = szPage;
-  iOffset = walFrameOffset(iFrame+1, szPage);
+  // ywshin: reset iOffeste for ZNS device
+  iOffset = walFrameOffsetZNS(iFrame+1, szPage);
+  ////////////////////////
+  //iOffset = walFrameOffset(iFrame+1, szPage);
   szFrame = szPage + WAL_FRAME_HDRSIZE;
 
   /* Write all frames into the log file exactly once */
@@ -3902,6 +4160,7 @@ static int walFrames(
     ** set Wal.writeLock to WAL_WRITELOCK_RECKSUM - indicating that
     ** checksums must be recomputed when the transaction is committed.  */
     if( iFirst && (p->pDirty || isCommit==0) ){
+      // TDOO(ywshin): we need to fix it 
       u32 iWrite = 0;
       VVA_ONLY(rc =) sqlite3WalFindFrame(pWal, p->pgno, &iWrite);
       assert( rc==SQLITE_OK || iWrite==0 );
@@ -3927,7 +4186,9 @@ static int walFrames(
     rc = walWriteOneFrame(&w, p, nDbSize, iOffset);
     if( rc ) return rc;
     pLast = p;
-    iOffset += szFrame;
+    // ywshin: zns; we calcluate iOffset;
+    iOffset += WAL_FRAME_HDRSIZE;
+    // iOffset += szFrame;
     p->flags |= PGHDR_WAL_APPEND;
   }
 
@@ -4096,6 +4357,26 @@ static int sqlite3WalCheckpoint(
   int (*xCb)(void*, int, const unsigned char*, int, int, int),       /* page, page_no, frame_no */
   void *pCbData
 ){
+  
+  // ywshin: count up if WAL checkpoint is runned
+  gWalCheckpointCount++;
+  /*
+  FILE *fp = fopen("/home/femu/libsql-sqlite3/benchmark/wal_log/seq_wal_page_log.txt", "a");  // append
+  if (fp) {
+      fprintf(fp, "[WAL] Checkpoint executed: total count=%d\n", gWalCheckpointCount);
+      fclose(fp);  
+  } else {
+      fprintf(stderr, "Failed to open seq_wal_page_log file\n");
+  }
+  
+  FILE *fp2 = fopen("/home/femu/libsql-sqlite3/benchmark/wal_log/seq_checkpoint_page_order.txt", "a");
+  if (fp2) {
+      fprintf(fp2, "[WAL] Checkpoint %d start!\n", gWalCheckpointCount);
+      fclose(fp2);
+  } else {
+      fprintf(stderr, "Failed to open seq_checkpoint_page_order file\n");
+  }
+  */
   int rc;                         /* Return code */
   int isChanged = 0;              /* True if a new wal-index header is loaded */
   int eMode2 = eMode;             /* Mode to pass to walCheckpoint() */
@@ -4555,6 +4836,9 @@ static int sqlite3WalOpen(
     out->methods.xEndReadTransaction = (void (*)(wal_impl *))sqlite3WalEndReadTransaction;
     out->methods.xFindFrame = (int (*)(wal_impl *, unsigned int, unsigned int *))sqlite3WalFindFrame;
     out->methods.xReadFrame = (int (*)(wal_impl *, unsigned int, int, unsigned char *))sqlite3WalReadFrame;
+    // ywshin: declare sqlite3WalReadFrameZNS
+    out->methods.xReadFrameZNS = (int (*)(wal_impl *, unsigned int, int, unsigned char *))sqlite3WalReadFrameZNS; 
+    /////////////////////////////////////////////////////////////////////////////////////////////////////////////
     out->methods.xReadFrameRaw = (int (*)(wal_impl *, unsigned int, int, unsigned char *))sqlite3WalReadFrameRaw;
     out->methods.xDbsize = (unsigned int (*)(wal_impl *))sqlite3WalDbsize;
     out->methods.xBeginWriteTransaction = (int (*)(wal_impl *))sqlite3WalBeginWriteTransaction;

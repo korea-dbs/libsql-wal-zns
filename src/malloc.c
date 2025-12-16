@@ -300,9 +300,17 @@ void *sqlite3Malloc(u64 n){
   if( n==0 || n>SQLITE_MAX_ALLOCATION_SIZE ){
     p = 0;
   }else if( sqlite3GlobalConfig.bMemstat ){
+    // sqlite3_mutex_enter(mem0.mutex);
+    // mallocWithAlarm((int)n, &p);
+    // sqlite3_mutex_leave(mem0.mutex);
+    
+    // ywshin: we need to align 4096 byte
     sqlite3_mutex_enter(mem0.mutex);
-    mallocWithAlarm((int)n, &p);
+    if (posix_memalign(&p, 4096, n) != 0) {
+        fprintf(stderr, "[DEBUG] posix_memalign error!\n");
+    }
     sqlite3_mutex_leave(mem0.mutex);
+
   }else{
     p = sqlite3GlobalConfig.m.xMalloc((int)n);
   }

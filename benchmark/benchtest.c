@@ -8,6 +8,7 @@
 #include "stdarg.h"
 #include "time.h"
 #include "sys/stat.h"
+#include "stdio.h" // ywshin: include stdio.h
 
 #define eprintf(...) fprintf(stderr, __VA_ARGS__)
 #define ensure(condition, ...) { if (!(condition)) { eprintf(__VA_ARGS__); exit(1); } }
@@ -105,6 +106,12 @@ int main(int argc, char* argv[]) {
   int total_inserts = 0;
   int total_deletes = 0;
   int index = 0;
+
+  // ywshin: variable for measuring insert + wal_checkpoint time
+  struct timespec start_ts, end_ts;
+  double total_insert_wal_time;
+  clock_gettime(CLOCK_MONOTONIC, &start_ts);
+
   while (fgets(line, sizeof(line), queries_f)) {
     if( index % 100 == 0 ){
       eprintf("progress: %d lines\n", index);
@@ -127,6 +134,12 @@ int main(int argc, char* argv[]) {
       }
       if (total_inserts > 0) {
         printf("  insert: %.2f micros (avg.), %d (count)\n", total_insert_time / total_inserts * 1000000, total_inserts);
+        // ywshin: print insert + wal_checkpoint time
+        clock_gettime(CLOCK_MONOTONIC, &end_ts);
+        total_insert_wal_time =
+          (end_ts.tv_sec - start_ts.tv_sec) +
+          (end_ts.tv_nsec - start_ts.tv_nsec) / 1e9;
+        printf("  total_insert_wal_time = %.6f seconds\n", total_insert_wal_time);
       }
       if (total_deletes > 0) {
         printf("  delete: %.2f micros (avg.), %d (count)\n", total_delete_time / total_deletes * 1000000, total_deletes);

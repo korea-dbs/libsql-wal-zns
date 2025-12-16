@@ -13,8 +13,8 @@ blobtest: blobtest.c
 diskann.sql:
 	@python3 workload.py diskann 64 1000 1000 > diskann.sql
 diskann: benchtest diskann.sql
-	@rm test.db || exit 0
-	@LD_LIBRARY_PATH=../.libs/ ./benchtest diskann.sql test.db
+	@rm /mnt/nvme/test.db || exit 0
+	@LD_LIBRARY_PATH=../.libs/ ./benchtest diskann.sql /mnt/nvme/test.db
 
 bruteforce.sql:
 	@python3 workload.py bruteforce 64 1000 1000 > bruteforce.sql
@@ -34,4 +34,6 @@ clean:
 	-rm *.sql
 	-rm *.db
 	-rm *.db-*
-	-rm *.db-*
+	-rm /mnt/nvme/*.db
+	-rm /mnt/nvme/*.db-*
+	-rm /home/femu/libsql-sqlite3/benchmark/wal_log/seq*

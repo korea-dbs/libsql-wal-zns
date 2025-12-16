@@ -72,8 +72,8 @@ TCC += -DSQLITE_THREADSAFE=@SQLITE_THREADSAFE@
 OPT_WASM_RUNTIME = @OPT_WASM_RUNTIME@
 
 # Any target libraries which libsqlite must be linked against
-#
-TLIBS = @LIBS@ $(LIBS)
+# ywshin: add libzbd library
+TLIBS = @LIBS@ $(LIBS) -lzbd
 
 # Flags controlling use of the in memory btree implementation
 #
